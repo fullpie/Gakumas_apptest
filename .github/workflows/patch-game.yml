@@ -27,6 +27,11 @@ on:
         required: false
         default: false
         type: boolean
+      play_device:
+        description: "Android phone profile for Play downloads."
+        type: choice
+        default: px_9a
+        options: [px_9a, sm_s25u]
       force:
         description: "Create or replace the release even when the tag already exists."
         required: false
@@ -211,6 +216,7 @@ jobs:
           PLAY_EMAIL: ${{ secrets.PLAY_EMAIL }}
           AAS_TOKEN: ${{ secrets.AAS_TOKEN }}
           PLAY_EMAIL_SHA256: ${{ vars.PLAY_EMAIL_SHA256 }}
+          PLAY_DEVICE: ${{ inputs.play_device || 'px_9a' }}
         run: |
           set -euo pipefail
           exec python3 .github/scripts/download_play.py

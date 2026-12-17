@@ -51,7 +51,7 @@ def main() -> None:
     if not email or not token or any(c in email + token for c in "\r\n"):
         sys.exit("Missing or invalid PLAY_EMAIL / AAS_TOKEN in the GitHub environment.")
     expected = os.environ.get("PLAY_EMAIL_SHA256", "")
-    if not expected and os.environ.get("GITHUB_REF") == "refs/heads/agent/google-play-download":
+    if not expected and os.environ.get("GITHUB_ACTIONS") == "true":
         sys.exit("Expected Play account has not been configured for this branch.")
     if expected and hashlib.sha256(email.encode()).hexdigest() != expected:
         sys.exit("Wrong Google Play account configured. No login attempted.")
@@ -60,9 +60,13 @@ def main() -> None:
 
     # apkeep 1.1.0 prompts for email and token on stdin when these are omitted.
     # A failed lookup can return exit code 0. Require explicit success and files.
+    device = os.environ.get("PLAY_DEVICE", "px_9a")
+    if device not in {"px_9a", "sm_s25u"}:
+        sys.exit("Unsupported Play device profile.")
+    print(f"Checking Google Play delivery for {device}.", flush=True)
     result = run_apkeep(
         ["./apkeep", "-a", package, "-d", "google-play", "-o",
-         "locale=ja_JP,timezone=Asia/Tokyo,split_apk=true", "."],
+         f"device={device},locale=ja_JP,timezone=Asia/Tokyo,split_apk=true", "."],
         f"{email}\n{token}\n".encode(),
     )
     output = result.stdout
