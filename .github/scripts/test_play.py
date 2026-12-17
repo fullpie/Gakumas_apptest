@@ -1,6 +1,7 @@
 """Offline checks for the Play download gate. No live credentials required."""
 import os
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -34,6 +35,20 @@ class PlayDownloadTests(unittest.TestCase):
         self.check_result(b"Could not log in", "login failed")
         self.check_result(b"Invalid app response", "did not offer")
         self.check_result(b"--accept-tos", "terms acceptance")
+        self.check_result(b"An error has occurred attempting to download test.game. Skipping...", "retries")
+        self.check_result(b"thread 'main' panicked at", "crashed")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux runner only")
+    def test_terminal_error_capture(self):
+        result = download_play.run_apkeep(
+            [sys.executable, "-c", "import sys; assert sys.stderr.isatty() and "
+             "not sys.stdin.isatty(); sys.stdin.read(); "
+             "print('Invalid app response', file=sys.stderr)"],
+            b"synthetic-input\n",
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(b"Invalid app response", result.stdout)
+        self.assertNotIn(b"synthetic-input", result.stdout)
 
     def test_wrong_account(self):
         env = {"GAME_ID": "test.game", "PLAY_EMAIL": "wrong@example.invalid",
