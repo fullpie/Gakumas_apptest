@@ -6,6 +6,7 @@ import sys
 import time
 from typing import Any
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
@@ -48,7 +49,8 @@ def nested_lookup(source: Any, indexes: list[int]) -> Any:
 
 
 def get_version(package_name: str, language: str) -> str:
-    page = fetch(f"https://play.google.com/store/apps/details?id={package_name}&hl={language}")
+    query = urlencode({"id": package_name, "hl": language, "gl": "JP"})
+    page = fetch(f"https://play.google.com/store/apps/details?{query}")
     dataset: dict[str, Any] = {}
     for match in SCRIPT_RE.findall(page):
         keys = KEY_RE.findall(match)
@@ -61,7 +63,7 @@ def get_version(package_name: str, language: str) -> str:
     except (KeyError, TypeError, IndexError) as exc:
         raise RuntimeError("could not locate app version in Google Play page data") from exc
 
-    if not isinstance(version, str) or not version.strip():
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", version.strip()):
         raise RuntimeError(f"invalid Google Play version value: {version!r}")
     return version.strip()
 
@@ -69,7 +71,7 @@ def get_version(package_name: str, language: str) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--package", required=True)
-    parser.add_argument("--language", default="en")
+    parser.add_argument("--language", default="ja")
     args = parser.parse_args()
 
     print(get_version(args.package, args.language))
