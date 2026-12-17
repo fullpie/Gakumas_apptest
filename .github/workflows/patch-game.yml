@@ -159,6 +159,7 @@ jobs:
           PLAY_VERSION: ${{ steps.plan.outputs.game_version }}
         run: |
           set -euo pipefail
+          python -B .github/scripts/test_play.py -v
           curl -fsSL --retry 3 "$APKEEP_URL" -o apkeep
           printf '%s  apkeep\n' "$APKEEP_SHA256" | sha256sum -c -
           chmod +x apkeep
@@ -168,7 +169,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    environment: ${{ github.ref == 'refs/heads/main' && 'game-patch' || 'gkms-google-play-test' }}
+    environment: ${{ needs.check.outputs.source == 'google_play' && github.ref != 'refs/heads/main' && 'gkms-google-play-test' || 'game-patch' }}
     needs: check
     if: needs.check.outputs.should_build == 'true'
     outputs:
@@ -209,6 +210,7 @@ jobs:
         env:
           PLAY_EMAIL: ${{ secrets.PLAY_EMAIL }}
           AAS_TOKEN: ${{ secrets.AAS_TOKEN }}
+          PLAY_EMAIL_SHA256: ${{ vars.PLAY_EMAIL_SHA256 }}
         run: |
           set -euo pipefail
           exec python3 .github/scripts/download_play.py

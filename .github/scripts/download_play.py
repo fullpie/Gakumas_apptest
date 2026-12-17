@@ -1,4 +1,5 @@
 """Run the pinned apkeep binary without putting credentials in argv or logs."""
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -11,6 +12,11 @@ def main() -> None:
     token = os.environ.pop("AAS_TOKEN", "").strip()
     if not email or not token or any(c in email + token for c in "\r\n"):
         sys.exit("Missing or invalid PLAY_EMAIL / AAS_TOKEN in the GitHub environment.")
+    expected = os.environ.get("PLAY_EMAIL_SHA256", "")
+    if not expected and os.environ.get("GITHUB_REF") == "refs/heads/agent/google-play-download":
+        sys.exit("Expected Play account has not been configured for this branch.")
+    if expected and hashlib.sha256(email.encode()).hexdigest() != expected:
+        sys.exit("Wrong Google Play account configured. No login attempted.")
     if Path(package).exists() or Path(f"{package}.apk").exists():
         sys.exit("Refusing to use an existing download.")
 
