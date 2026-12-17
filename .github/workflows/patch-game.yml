@@ -2,15 +2,16 @@ name: Game Patch Release
 
 on:
   schedule:
-    - cron: "15 18 * * *"
+    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       source:
         description: "Game APK source."
         required: true
-        default: "apkpure"
+        default: "auto"
         type: choice
         options:
+          - auto
           - apkpure
           - manual_xapk
           - google_play
@@ -42,6 +43,10 @@ on:
         required: false
         default: false
         type: boolean
+
+concurrency:
+  group: game-patch-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -90,20 +95,30 @@ jobs:
           PROBE_ONLY: ${{ inputs.probe_only || false }}
         run: |
           set -euo pipefail
-          source="${INPUT_SOURCE:-apkpure}"
-          if [ "$source" != "google_play" ] && [ "$source" != "manual_xapk" ] && [ "$source" != "apkpure" ]; then
+          source="${INPUT_SOURCE:-auto}"
+          if [ "$source" != auto ] && [ "$source" != "google_play" ] && [ "$source" != "manual_xapk" ] && [ "$source" != "apkpure" ]; then
             echo "Unsupported source: $source"
             exit 1
           fi
 
-          if [ "$PROBE_ONLY" = true ] && [ "$source" != google_play ]; then
-            echo "::error::probe_only requires source=google_play"
+          if [ "$PROBE_ONLY" = true ] && [ "$source" != google_play ] && [ "$source" != auto ]; then
+            echo "::error::probe_only requires source=google_play or auto"
             exit 1
           fi
 
-          xapk_url="${INPUT_XAPK_URL:-}"
+          xapk_url=""
           version_known=true
-          if [ "$source" = "apkpure" ]; then
+          if [ "$source" = auto ]; then
+            if [ "${INPUT_FORCE:-false}" = true ]; then
+              echo "::error::Force requires an explicit download source."
+              exit 1
+            fi
+            plan="$(python .github/scripts/plan_game.py "$GAME_ID")"
+            echo "$plan"
+            source="$(jq -r .source <<< "$plan")"
+            game_version="$(jq -r .version <<< "$plan")"
+            xapk_url="$(jq -r .xapk_url <<< "$plan")"
+          elif [ "$source" = "apkpure" ]; then
             if apkpure_info="$(python .github/scripts/apkpure_latest.py --package "$GAME_ID")"; then
               game_version="$(printf '%s' "$apkpure_info" | python -c "import json,sys; print(json.load(sys.stdin)['version'])")"
               xapk_url="$(printf '%s' "$apkpure_info" | python -c "import json,sys; print(json.load(sys.stdin)['xapk_url'])")"
@@ -118,6 +133,7 @@ jobs:
             test -n "${INPUT_GAME_VERSION:-}" || { echo "game_version is required for manual_xapk"; exit 1; }
             game_version="$INPUT_GAME_VERSION"
             xapk_url="$INPUT_XAPK_URL"
+            [[ "$xapk_url" = https://* && "$xapk_url" != *$'\n'* && "$xapk_url" != *$'\r'* ]]
           else
             game_version="$(python .github/scripts/google_play_version.py --package "$GAME_ID")"
             if [ -n "$INPUT_GAME_VERSION" ] && [ "$game_version" != "$INPUT_GAME_VERSION" ]; then
@@ -135,6 +151,9 @@ jobs:
           patched_apk_name="Gakumas_${game_version}_Localify_Embedded.apk"
 
           should_build=true
+          if [ "$source" = none ]; then
+            should_build=false
+          fi
           if [ "$PROBE_ONLY" = true ]; then
             should_build=false
           fi
@@ -164,22 +183,23 @@ jobs:
           PLAY_VERSION: ${{ steps.plan.outputs.game_version }}
         run: |
           set -euo pipefail
-          python -B .github/scripts/test_play.py -v
+          python -B -m unittest discover -s .github/scripts -p 'test_*.py' -v
           curl -fsSL --retry 3 "$APKEEP_URL" -o apkeep
           printf '%s  apkeep\n' "$APKEEP_SHA256" | sha256sum -c -
           chmod +x apkeep
           ./apkeep --version
-          echo "JP listing: $PLAY_VERSION. Preflight only; no account, APK download or release tested." >> "$GITHUB_STEP_SUMMARY"
+          echo "Planned version: $PLAY_VERSION. Preflight only; no account, APK download or release tested." >> "$GITHUB_STEP_SUMMARY"
 
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    environment: ${{ needs.check.outputs.source == 'google_play' && github.ref != 'refs/heads/main' && 'gkms-google-play-test' || 'game-patch' }}
+    environment: ${{ needs.check.outputs.source == 'google_play' && 'gkms-google-play-test' || 'game-patch' }}
     needs: check
     if: needs.check.outputs.should_build == 'true'
     outputs:
       release_tag: ${{ steps.result.outputs.tag }}
       version: ${{ steps.result.outputs.version }}
+      source: ${{ steps.result.outputs.source }}
       artifact: ${{ steps.result.outputs.artifact }}
 
     env:
@@ -210,7 +230,9 @@ jobs:
           chmod +x apkeep
 
       - name: Download Google Play split APKs
+        id: play
         if: env.SOURCE == 'google_play'
+        continue-on-error: ${{ needs.check.outputs.xapk_url != '' && (github.event_name == 'schedule' || inputs.source == 'auto') }}
         timeout-minutes: 15
         env:
           PLAY_EMAIL: ${{ secrets.PLAY_EMAIL }}
@@ -220,6 +242,14 @@ jobs:
         run: |
           set -euo pipefail
           exec python3 .github/scripts/download_play.py
+
+      - name: Use APKPure only if the same version was available
+        if: steps.play.outcome == 'failure' && steps.play.conclusion == 'success'
+        run: |
+          set -euo pipefail
+          test -n "$XAPK_URL"
+          echo "::warning::Google Play failed. Trying APKPure for the same version."
+          echo "SOURCE=apkpure" >> "$GITHUB_ENV"
 
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
@@ -260,10 +290,6 @@ jobs:
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" --install "build-tools;34.0.0"
           echo "$ANDROID_HOME/build-tools/34.0.0" >> "$GITHUB_PATH"
-
-      - name: Verify Play package, version and split signatures
-        if: env.SOURCE == 'google_play'
-        run: python .github/scripts/verify_play.py "$GAME_ID" "$GAME_VERSION"
 
       - name: Install host tools
         run: |
@@ -326,6 +352,11 @@ jobs:
             --output "$GAME_ID")"
           printf '%s\n' "$summary"
           actual_version="$(printf '%s' "$summary" | python -c "import json,sys; print(json.load(sys.stdin).get('version_name') or '')")"
+          if [ "$VERSION_KNOWN" != true ] && [ -z "$actual_version" ]; then
+            echo "::error::No version available in XAPK."
+            exit 1
+          fi
+          [[ -z "$actual_version" || "$actual_version" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]]
           if [ -n "$actual_version" ] && [ "$actual_version" != "$GAME_VERSION" ]; then
             {
               echo "GAME_VERSION=$actual_version"
@@ -342,11 +373,15 @@ jobs:
           fi
           find "$GAME_ID" -maxdepth 2 -type f -printf "%p %s bytes\n" | sort
 
+      - name: Verify package, version and split signatures
+        if: env.SHOULD_RELEASE != 'false'
+        run: python .github/scripts/verify_play.py "$GAME_ID" "$GAME_VERSION"
+
       - name: Merge split APKs
         if: ${{ env.SHOULD_RELEASE != 'false' }}
         run: |
           set -euo pipefail
-          if [ "$SOURCE" = google_play ] && [ -f "$GAME_ID.apk" ]; then
+          if [ -f "$GAME_ID.apk" ]; then
             cp "$GAME_ID.apk" "$GAME_APK_NAME"
           else
             java -jar APKEditor.jar m -i "$GAME_ID" -o "$GAME_APK_NAME"
@@ -390,6 +425,14 @@ jobs:
         run: |
           set -euo pipefail
           apksigner verify --verbose --print-certs "$PATCHED_APK_NAME"
+          python - "$PATCHED_APK_NAME" "$GAME_ID" "$GAME_VERSION" <<'PY'
+          import subprocess
+          import sys
+          manifest = subprocess.check_output(["aapt2", "dump", "badging", sys.argv[1]], text=True, errors="replace")
+          line = next((s for s in manifest.splitlines() if s.startswith("package: ")), "")
+          if f"name='{sys.argv[2]}'" not in line or f"versionName='{sys.argv[3]}'" not in line:
+              raise SystemExit("Patched APK package or version mismatch")
+          PY
           clean_size="$(stat -c%s "$GAME_APK_NAME")"
           patched_size="$(stat -c%s "$PATCHED_APK_NAME")"
           max_expected_size=$((clean_size + 64 * 1024 * 1024))
@@ -440,7 +483,8 @@ jobs:
           test "$RELEASE_TAG" = "game-v$GAME_VERSION"
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "version=$GAME_VERSION" >> "$GITHUB_OUTPUT"
-          echo "artifact=Gakumas-Patched-Game-$GAME_VERSION" >> "$GITHUB_OUTPUT"
+          echo "source=$SOURCE" >> "$GITHUB_OUTPUT"
+          echo "artifact=Gakumas-Patched-Game-$GAME_VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           echo "Verified patched APK: $GAME_VERSION ($SOURCE)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload workflow artifact
@@ -449,19 +493,38 @@ jobs:
         with:
           name: ${{ steps.result.outputs.artifact }}
           if-no-files-found: error
+          retention-days: ${{ github.ref == 'refs/heads/main' && 7 || 1 }}
           path: |
             ${{ env.PATCHED_APK_NAME }}
             gkms-game-patch.json
 
+  verify_artifact:
+    needs: build
+    if: needs.build.outputs.release_tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+      - name: Verify release metadata and APK after upload
+        env:
+          TAG: ${{ needs.build.outputs.release_tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+          APK: Gakumas_${{ needs.build.outputs.version }}_Localify_Embedded.apk
+          SOURCE: ${{ needs.build.outputs.source }}
+        run: |
+          set -euo pipefail
+          test "$(jq -r .source gkms-game-patch.json)" = "$SOURCE"
+          test "$(jq -r .releaseTag gkms-game-patch.json)" = "$TAG"
+          test "$(jq -r .gameVersion gkms-game-patch.json)" = "$VERSION"
+          test "$(jq -r .gamePackageName gkms-game-patch.json)" = "$GAME_ID"
+          test "$(jq -r '.assets[0].browserDownloadUrl' gkms-game-patch.json)" = "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$APK"
+          printf '%s  %s\n' "$(jq -r '.assets[0].sha256' gkms-game-patch.json)" "$APK" | sha256sum -c -
+          echo "$TAG validated. Only main may publish a release." >> "$GITHUB_STEP_SUMMARY"
+
   publish:
-    needs: [check, build]
-    if: >-
-      needs.build.outputs.release_tag != '' &&
-      (github.ref == 'refs/heads/main' ||
-       (github.ref == 'refs/heads/agent/google-play-download' &&
-        github.event_name == 'workflow_dispatch' &&
-        needs.check.outputs.source == 'google_play' &&
-        !inputs.force && !inputs.probe_only))
+    needs: [build, verify_artifact]
+    if: github.ref == 'refs/heads/main' && needs.build.outputs.release_tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -469,7 +532,7 @@ jobs:
       RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
       GAME_VERSION: ${{ needs.build.outputs.version }}
       PATCHED_APK_NAME: Gakumas_${{ needs.build.outputs.version }}_Localify_Embedded.apk
-      SOURCE: ${{ needs.check.outputs.source }}
+      SOURCE: ${{ needs.build.outputs.source }}
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
